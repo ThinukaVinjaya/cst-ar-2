@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>CST LAN Challenge – Fist Fight AR</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -694,13 +697,13 @@ stage.prepend(renderer.domElement);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, stage.clientWidth / Math.max(stage.clientHeight, 1), 0.01, 50);
-camera.position.set(0, 0.20, 0.56);
+camera.position.set(0, 0.18, 0.52);
 
 const controls = new OrbitControls(camera, renderer.domElement);
-controls.target.set(0, 0.12, 0);
+controls.target.set(0, 0.125, 0);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
-controls.minDistance = 0.22;
+controls.minDistance = 0.20;
 controls.maxDistance = 2.0;
 controls.update();
 
@@ -719,6 +722,7 @@ scene.add(previewFloor);
 
 // Outer root -> inner fbxWrap
 const modelRoot = new THREE.Group();
+modelRoot.visible = false; // Hidden until initial pose, scale, and grounding are completely applied
 const fbxWrap = new THREE.Group();
 modelRoot.add(fbxWrap);
 scene.add(modelRoot);
@@ -734,13 +738,24 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isAndroid = /Android/i.test(navigator.userAgent);
 
-const hasWebXR = !!(navigator.xr && await Promise.race([
-  navigator.xr.isSessionSupported('immersive-ar').catch(() => false),
-  new Promise(r => setTimeout(() => r(false), 2000))
-]));
+let hasWebXR = !!navigator.xr;
+if (navigator.xr && typeof navigator.xr.isSessionSupported === 'function') {
+  navigator.xr.isSessionSupported('immersive-ar')
+    .then(supported => {
+      hasWebXR = !!supported;
+      updateButtons();
+    })
+    .catch(() => {
+      hasWebXR = false;
+      updateButtons();
+    });
+}
 
-if (isAndroid && !hasWebXR) {
-  const glbUrl = new URL('models/fist_fight_a.glb', window.location.href).href;
+// Configure Google Scene Viewer URL for Android (supports both HTTPS hosting and HTTP LAN fallback)
+if (isAndroid) {
+  const glbUrl = window.location.protocol === 'https:'
+    ? new URL('models/fist_fight_a.glb', window.location.href).href
+    : 'https://thinukavinjaya.github.io/cst-ar-2/models/fist_fight_a.glb';
   const fallbackUrl = encodeURIComponent(window.location.href);
   androidSvBtn.href =
     `intent://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(glbUrl)}&mode=ar_only&resizable=false&title=Fist+Fight+A` +
@@ -754,8 +769,14 @@ function updateButtons() {
     androidSvBtn.style.display = 'none';
     iosBtn.style.display = 'block';
     if (modelReady) note.textContent = 'Tap Open AR camera, scan the real table, and walk 360° around the fighter.';
+  } else if (isAndroid && !hasWebXR) {
+    // On Android without WebXR (e.g. HTTP LAN or non-WebXR browser), launch Google Scene Viewer native AR directly
+    xrBtn.style.display = 'none';
+    androidSvBtn.style.display = 'block';
+    iosBtn.style.display = 'none';
+    if (modelReady) note.textContent = 'Tap Open AR camera, scan the table, and walk 360° around the fighter.';
   } else {
-    // Android, Desktop, or other browsers: always provide active AR button
+    // Android with WebXR, Desktop, or other browsers
     xrBtn.style.display = 'block';
     androidSvBtn.style.display = 'none';
     iosBtn.style.display = 'none';
@@ -797,12 +818,37 @@ function startClipOnMixer(targetFbx, clip) {
   return m;
 }
 
-// Pre-allocated vectors for exact CPU skeletal skinning bounding box
-const _skinBasePos = new THREE.Vector3();
-const _skinPos = new THREE.Vector3();
-const _boneMatrix = new THREE.Matrix4();
+// Realistic ambient contact shadow disk under the fighter's boots for solid table grounding
+function createContactShadow() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(64, 64, 0, 64, 64, 60);
+  grad.addColorStop(0, 'rgba(0, 0, 0, 0.72)');
+  grad.addColorStop(0.35, 'rgba(0, 0, 0, 0.40)');
+  grad.addColorStop(0.70, 'rgba(0, 0, 0, 0.12)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(64, 64, 60, 0, Math.PI * 2);
+  ctx.fill();
 
-// Compute exact bounding box of posed SkinnedMeshes with CPU skinning
+  const texture = new THREE.CanvasTexture(canvas);
+  const geo = new THREE.PlaneGeometry(0.24, 0.24);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    map: texture,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false
+  });
+  const shadowMesh = new THREE.Mesh(geo, mat);
+  shadowMesh.position.y = 0.0005;
+  return shadowMesh;
+}
+
+// Compute exact bounding box of posed SkinnedMeshes with Three.js CPU skeletal skinning
 function computeExactSkinnedBox(root) {
   root.updateMatrixWorld(true);
   const box = new THREE.Box3();
@@ -816,34 +862,19 @@ function computeExactSkinnedBox(root) {
 
     if (o.isSkinnedMesh && o.skeleton && o.skeleton.bones && o.skeleton.bones.length > 0) {
       try { o.skeleton.update(); } catch (_) {}
-      const skinIdx = o.geometry.attributes.skinIndex;
-      const skinWt = o.geometry.attributes.skinWeight;
-      const skeleton = o.skeleton;
+      // Check every single vertex for boot/feet meshes to guarantee 100% exact sole contact at Y=0
+      const nameLower = o.name.toLowerCase();
+      const isBoots = nameLower.includes('shoe') || nameLower.includes('boot') || nameLower.includes('feet') || nameLower.includes('foot') || pos.count < 3000;
+      const step = isBoots ? 1 : Math.max(1, Math.floor(pos.count / 1200));
 
-      const step = Math.max(1, Math.floor(pos.count / 800));
       for (let i = 0; i < pos.count; i += step) {
-        _skinBasePos.fromBufferAttribute(pos, i);
-        if (o.bindMatrix) _skinBasePos.applyMatrix4(o.bindMatrix);
-        v.set(0, 0, 0);
-
-        if (skinIdx && skinWt) {
-          for (let j = 0; j < 4; j++) {
-            const wt = skinWt.getComponent(i, j);
-            if (wt === 0) continue;
-            const bIdx = skinIdx.getComponent(i, j);
-            const bone = skeleton.bones[bIdx];
-            if (!bone || !skeleton.boneInverses[bIdx]) continue;
-
-            _boneMatrix.multiplyMatrices(bone.matrixWorld, skeleton.boneInverses[bIdx]);
-            _skinPos.copy(_skinBasePos).applyMatrix4(_boneMatrix);
-            v.addScaledVector(_skinPos, wt);
-          }
-          if (o.bindMatrixInverse) v.applyMatrix4(o.bindMatrixInverse);
+        if (typeof o.applyBoneTransform === 'function') {
+          v.fromBufferAttribute(pos, i);
+          o.applyBoneTransform(i, v);
           v.applyMatrix4(o.matrixWorld);
         } else {
-          v.copy(_skinBasePos).applyMatrix4(o.matrixWorld);
+          v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
         }
-
         if (isFinite(v.x) && isFinite(v.y) && isFinite(v.z)) {
           box.expandByPoint(v);
           validCount++;
@@ -857,17 +888,6 @@ function computeExactSkinnedBox(root) {
           box.expandByPoint(v);
           validCount++;
         }
-      }
-    }
-  });
-
-  // Also include all bone positions to guarantee we encompass head and feet tips
-  root.traverse(o => {
-    if (o.isBone) {
-      v.setFromMatrixPosition(o.matrixWorld);
-      if (isFinite(v.x) && isFinite(v.y) && isFinite(v.z)) {
-        box.expandByPoint(v);
-        validCount++;
       }
     }
   });
@@ -1083,9 +1103,20 @@ async function loadFBXModel() {
     if (!box2.isEmpty()) {
       const cx = (box2.min.x + box2.max.x) * 0.5;
       const cz = (box2.min.z + box2.max.z) * 0.5;
+      // Position boots flush at ground Y = 0.0 directly on the tabletop plane
       fbxWrap.position.set(-cx, -box2.min.y, -cz);
       fbxWrap.updateMatrixWorld(true);
     }
+
+    // Add full-scale (24cm) ambient contact shadow directly at ground Y = 0 on modelRoot (NOT inside scaled fbxWrap)
+    const existingShadow = modelRoot.getObjectByName('groundContactShadow');
+    if (existingShadow) modelRoot.remove(existingShadow);
+    const contactShadow = createContactShadow();
+    contactShadow.name = 'groundContactShadow';
+    modelRoot.add(contactShadow);
+
+    // Reveal model now that fighter is fully positioned and standing upright
+    modelRoot.visible = true;
 
     // Stage 3: Ready for AR!
     setPipelineStage(3);
@@ -1159,10 +1190,14 @@ async function startCameraAR() {
   if (androidSvBtn) androidSvBtn.style.display = 'none';
   if (iosBtn) iosBtn.style.display = 'none';
 
-  camera.position.set(0, 0.28, 0.65);
-  controls.target.set(0, 0.12, 0);
+  // Frame camera so fighter's boots sit cleanly in the lower tabletop zone of the camera feed
+  camera.position.set(0, 0.30, 0.72);
+  controls.target.set(0, 0.21, 0);
+  controls.enablePan = false;
   controls.update();
-  note.textContent = 'Camera AR active! Drag to rotate & position fighter on your table.';
+
+  modelRoot.position.set(0, 0, 0);
+  note.textContent = 'Camera AR active! Drag to spin 360° around the fighter.';
 }
 
 function stopCameraAR() {
@@ -1175,6 +1210,11 @@ function stopCameraAR() {
   previewFloor.visible = true;
   stage.classList.remove('cam-ar-active');
   exitCamBtn.style.display = 'none';
+  modelRoot.position.set(0, 0, 0);
+  camera.position.set(0, 0.18, 0.52);
+  controls.target.set(0, 0.125, 0);
+  controls.enablePan = true;
+  controls.update();
   updateButtons();
 }
 exitCamBtn.onclick = stopCameraAR;
@@ -1214,6 +1254,7 @@ async function startXRSession(session) {
   arRim.position.set(-1.5, 1.5, -2.0);
   arScene.add(arRim);
 
+  // Clean reticle ring shown briefly while detecting table, hidden automatically once fighter lands
   const arReticle = new THREE.Mesh(
     new THREE.RingGeometry(0.06, 0.08, 36).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({ color: 0x00ffcc, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
@@ -1222,9 +1263,12 @@ async function startXRSession(session) {
   arReticle.visible = false;
   arScene.add(arReticle);
 
+  // Move animated fbxWrap into arModelRoot with full-scale 24cm contact shadow at Y = 0
   const arModelRoot = new THREE.Group();
   arModelRoot.visible = false;
   arModelRoot.add(fbxWrap);
+  const arContactShadow = createContactShadow();
+  arModelRoot.add(arContactShadow);
   arScene.add(arModelRoot);
 
   const arMixer = startClipOnMixer(loadedFbx, activeClip);
@@ -1234,14 +1278,13 @@ async function startXRSession(session) {
   let xrPlaced = false;
   let stableFrames = 0;
   let worldAnchor = null;
-  let targetY = 0;
-  let snapFrames = 0;
+  let lastHitResult = null;
   let lastHitPose = null;
+  let lastHitTime = 0;
   let lastViewerPose = null;
 
-  function placeCharacterAt(pp, vp) {
+  function placeCharacterAt(pp, vp, hitResult) {
     arModelRoot.position.set(pp.x, pp.y, pp.z);
-    targetY = pp.y;
     if (vp) {
       const p = vp.transform.position;
       arModelRoot.rotation.set(0, Math.atan2(p.x - pp.x, p.z - pp.z), 0);
@@ -1249,19 +1292,26 @@ async function startXRSession(session) {
     arModelRoot.visible = true;
     arReticle.visible = false;
     xrPlaced = true;
-    snapFrames = 0;
+
+    // Anchor fighter permanently to this exact real-world table spot and stop hit-testing so it never moves
+    if (hitResult && typeof hitResult.createAnchor === 'function') {
+      hitResult.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
+    }
+    if (hitSource) {
+      try { hitSource.cancel(); } catch (_) {}
+      hitSource = null;
+    }
 
     statusEl.style.display = 'block';
-    statusEl.textContent = 'Fighter fixed to table! Walk 360° around. (Tap to move)';
-    setTimeout(() => { statusEl.style.display = 'none'; }, 3000);
+    statusEl.textContent = 'Fighter fixed on table! Walk 360° around.';
+    setTimeout(() => { if (statusEl && xrPlaced) statusEl.style.display = 'none'; }, 2500);
   }
 
+  // Allow tap to place immediately while scanning; once fixed on table, fighter stays locked in place
   session.addEventListener('select', () => {
-    if (lastHitPose) {
-      placeCharacterAt(lastHitPose.transform.position, lastViewerPose);
-      if (typeof lastHitPose.createAnchor === 'function') {
-        lastHitPose.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
-      }
+    if (xrPlaced) return;
+    if (lastHitPose && (performance.now() - lastHitTime < 1500)) {
+      placeCharacterAt(lastHitPose.transform.position, lastViewerPose, lastHitResult);
     }
   });
 
@@ -1287,8 +1337,8 @@ async function startXRSession(session) {
     modelRoot.rotation.set(0, 0, 0);
     mixer = startClipOnMixer(loadedFbx, activeClip);
 
-    camera.position.set(0, 0.20, 0.56);
-    controls.target.set(0, 0.12, 0);
+    camera.position.set(0, 0.18, 0.52);
+    controls.target.set(0, 0.125, 0);
     controls.enabled = true;
     controls.update();
     onResize();
@@ -1299,25 +1349,19 @@ async function startXRSession(session) {
   session.addEventListener('end', cleanupAR);
 
   try {
-    try {
-      arRenderer.xr.setReferenceSpaceType('local-floor');
-    } catch (_) {
-      arRenderer.xr.setReferenceSpaceType('local');
-    }
+    arRenderer.xr.setReferenceSpaceType('local');
     await arRenderer.xr.setSession(session);
     refSpace = arRenderer.xr.getReferenceSpace();
   } catch (e) {
+    console.warn('WebXR setSession failed:', e);
     try { await session.end(); } catch (_) {}
     cleanupAR();
-    note.textContent = 'Could not attach WebXR session. Try Camera AR instead.';
-    return;
+    return false;
   }
 
+  // Request standard viewer hit-test immediately for fast reticle & surface locking on any tabletop
   session.requestReferenceSpace('viewer')
-    .then(sp => {
-      return session.requestHitTestSource({ space: sp, entityTypes: ['plane'] })
-        .catch(() => session.requestHitTestSource({ space: sp }));
-    })
+    .then(sp => session.requestHitTestSource({ space: sp }))
     .then(hs => { hitSource = hs; })
     .catch(() => { hitSource = null; });
 
@@ -1343,9 +1387,11 @@ async function startXRSession(session) {
       const vp = frame.getViewerPose(refSpace);
       if (vp) lastViewerPose = vp;
 
-      if (hitSource) {
+      if (!xrPlaced && hitSource) {
         const hits = frame.getHitTestResults(hitSource);
-        let foundTable = false;
+        let bestHit = null;
+        let bestPose = null;
+        let minPlaneY = Infinity;
 
         for (let i = 0; i < hits.length; i++) {
           const hit = hits[i];
@@ -1356,66 +1402,63 @@ async function startXRSession(session) {
           q.set(o.x, o.y, o.z, o.w);
           upVec.set(0, 1, 0).applyQuaternion(q);
 
+          // Horizontal surface check (upVec.y > 0.85), always picking lowest surface hit
           if (upVec.y > 0.85) {
-            foundTable = true;
-            lastHitPose = pose;
-            hitMat.fromArray(pose.transform.matrix);
-            arReticle.matrix.copy(hitMat);
-
-            const pp = pose.transform.position;
-
-            if (!xrPlaced) {
-              arReticle.visible = true;
-              if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.05) {
-                stableFrames++;
-              } else {
-                stableFrames = 1;
-              }
-              lastHitPos.set(pp.x, pp.y, pp.z);
-
-              if (stableFrames >= 60) {
-                placeCharacterAt(pp, vp);
-                if (typeof hit.createAnchor === 'function') {
-                  hit.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
-                }
-              }
-            } else {
-              if (Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z) < 0.45 && Math.abs(pp.y - targetY) < 0.35) {
-                targetY = pp.y;
-              }
+            const py = pose.transform.position.y;
+            if (py < minPlaneY) {
+              minPlaneY = py;
+              bestHit = hit;
+              bestPose = pose;
             }
-            break;
           }
         }
 
-        if (!foundTable && !xrPlaced) {
+        if (bestPose) {
+          lastHitResult = bestHit;
+          lastHitPose = bestPose;
+          lastHitTime = performance.now();
+          hitMat.fromArray(bestPose.transform.matrix);
+          arReticle.matrix.copy(hitMat);
+          arReticle.visible = true;
+
+          const pp = bestPose.transform.position;
+          statusEl.style.display = 'block';
+          statusEl.textContent = 'Table detected! Placing fighter…';
+
+          if (stableFrames > 0 && pp.y < lastHitPos.y - 0.04) {
+            stableFrames = 1;
+          } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.08) {
+            stableFrames++;
+          } else {
+            stableFrames = 1;
+          }
+          lastHitPos.set(pp.x, pp.y, pp.z);
+
+          // Fast auto-place (~0.25s) and immediately lock position onto table
+          if (stableFrames >= 15) {
+            placeCharacterAt(pp, vp, bestHit);
+          }
+        } else {
           arReticle.visible = false;
           stableFrames = 0;
+          statusEl.style.display = 'block';
+          statusEl.textContent = 'Move phone slowly to scan table…';
         }
       }
 
-      if (xrPlaced) {
-        snapFrames++;
-        arModelRoot.position.y += (targetY - arModelRoot.position.y) * Math.min(1, dt * 10);
-
-        if (worldAnchor && frame.trackedAnchors && frame.trackedAnchors.has(worldAnchor)) {
-          const anchorPose = frame.getPose(worldAnchor.anchorSpace, refSpace);
-          if (anchorPose) {
-            const ap = anchorPose.transform.position;
-            arModelRoot.position.x = ap.x;
-            arModelRoot.position.z = ap.z;
-          }
-        }
-
-        if (snapFrames > 240 && hitSource) {
-          try { hitSource.cancel(); } catch (_) {}
-          hitSource = null;
+      // Keep fighter locked rigidly to its spatial anchor on the table as user walks 360° around
+      if (xrPlaced && worldAnchor && frame.trackedAnchors && frame.trackedAnchors.has(worldAnchor)) {
+        const anchorPose = frame.getPose(worldAnchor.anchorSpace, refSpace);
+        if (anchorPose) {
+          const ap = anchorPose.transform.position;
+          arModelRoot.position.set(ap.x, ap.y, ap.z);
         }
       }
     }
 
     arRenderer.render(arScene, arCamera);
   });
+  return true;
 }
 
 // ---- Main AR Launch Trigger (Resilient Multi-Mode) ----
@@ -1431,54 +1474,46 @@ xrBtn.onclick = async () => {
     let session = null;
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['hit-test'],
-        optionalFeatures: ['dom-overlay', 'anchors', 'plane-detection'],
+        optionalFeatures: ['hit-test', 'dom-overlay', 'anchors', 'plane-detection'],
         domOverlay: { root: ov }
       });
     } catch (e1) {
-      console.warn('WebXR level 1 failed, trying level 2:', e1);
+      console.warn('WebXR level 1 failed, trying basic immersive-ar:', e1);
       try {
         session = await navigator.xr.requestSession('immersive-ar', {
-          optionalFeatures: ['hit-test', 'dom-overlay'],
-          domOverlay: { root: ov }
+          optionalFeatures: ['hit-test']
         });
       } catch (e2) {
-        console.warn('WebXR level 2 failed, trying level 3:', e2);
-        try {
-          session = await navigator.xr.requestSession('immersive-ar', {
-            requiredFeatures: ['hit-test']
-          });
-        } catch (e3) {
-          try {
-            session = await navigator.xr.requestSession('immersive-ar');
-          } catch (e4) {
-            console.warn('Native WebXR not available:', e4);
-          }
-        }
+        console.warn('Native WebXR not available:', e2);
       }
     }
 
     if (session) {
-      startXRSession(session);
-      return;
+      const ok = await startXRSession(session);
+      if (ok) return;
     }
     ov.style.display = 'none';
   }
 
-  // 2. Fallback to Live Camera AR Pass-Through (Universal: works over LAN, HTTP, desktop, mobile!)
+  // 2. On Android, prefer native Google Scene Viewer AR if WebXR failed so fighter sits on real-world table
+  if (isAndroid && androidSvBtn && androidSvBtn.href && androidSvBtn.href.startsWith('intent:')) {
+    window.location.href = androidSvBtn.href;
+    return;
+  }
+
+  // 3. Fallback to Live Camera AR Pass-Through (Universal for Desktop / non-ARCore browsers)
   try {
     await startCameraAR();
   } catch (camErr) {
     console.error('Camera AR error:', camErr);
-    if (isAndroid && androidSvBtn && androidSvBtn.href && androidSvBtn.href.startsWith('intent:')) {
-      window.location.href = androidSvBtn.href;
-      return;
-    }
     note.textContent = 'Could not open camera: ' + (camErr.message || 'Allow camera permission or host on HTTPS.');
   }
 };
 
-$('exit').onclick = () => { if (xrSession) xrSession.end(); };
+$('exit').onclick = () => {
+  if (xrSession) xrSession.end();
+  else if (camStream) stopCameraAR();
+};
 
 function onResize() {
   if (xrSession) return;
